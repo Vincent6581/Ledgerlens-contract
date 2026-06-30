@@ -578,3 +578,28 @@ pub fn governance_action_appended(env: &Env, new_head: &soroban_sdk::BytesN<32>)
 pub fn gate_enforcement_mode_set(env: &Env, strict: bool) {
     env.events().publish((symbol_short!("gate_enf"),), strict);
 }
+
+// ── #387: Reputation-weighted adaptive consensus events ───────────────────────
+
+/// Emitted when a signer's cached weight changes after an EMA deviation update.
+pub fn signer_weight_updated(env: &Env, signer: &Address, new_weight: u32, new_deviation: u32) {
+    env.events().publish(
+        (symbol_short!("sgn_wt_upd"), signer.clone()),
+        (new_weight, new_deviation),
+    );
+}
+
+/// Emitted when adaptive-weighted consensus fires for a (wallet, asset_pair).
+pub fn consensus_reached_adaptive(
+    env: &Env,
+    wallet: &Address,
+    asset_pair: &Symbol,
+    consensus_score: u32,
+    total_weight: u64,
+    signer_count: u32,
+) {
+    env.events().publish(
+        (symbol_short!("cons_adpt"), wallet.clone(), asset_pair.clone()),
+        (consensus_score, total_weight, signer_count),
+    );
+}

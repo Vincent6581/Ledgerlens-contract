@@ -8568,6 +8568,225 @@ impl LedgerLensScoreContract {
     ) -> Option<Address> {
         storage::get_registered_oracle(&env, &asset_pair)
     }
+
+    // ── #387 Reputation-weighted adaptive consensus ───────────────────────────
+
+    /// Sets the EMA alpha used to update per-signer deviation after each
+    /// consensus event.  `alpha_bps` must be in `[10, 500]` basis points.
+    /// Admin only.
+    ///
+    /// A small alpha (e.g. 100 bps = 1%) makes the EMA slow-moving and
+    /// resistant to short-term gaming.  The hard lower bound of 10 bps
+    /// prevents an attacker from freezing the EMA by setting it to 0.
+    pub fn set_accuracy_ema_alpha(env: Env, alpha_bps: u32) -> Result<(), Error> {
+        let admin = storage::get_admin(&env);
+        admin.require_auth();
+        if alpha_bps < crate::constants::MIN_ACCURACY_EMA_ALPHA_BPS
+            || alpha_bps > crate::constants::MAX_ACCURACY_EMA_ALPHA_BPS
+        {
+            return Err(Error::InvalidConsensusConfig);
+        }
+        storage::set_accuracy_ema_alpha(&env, alpha_bps);
+        Ok(())
+    }
+
+    /// Sets the quorum ratio in basis points (e.g. 6700 = 67%).
+    /// Admin only.  Bounded to `[1, 10000]`.
+    pub fn set_quorum_ratio(env: Env, ratio_bps: u32) -> Result<(), Error> {
+        let admin = storage::get_admin(&env);
+        admin.require_auth();
+        if ratio_bps == 0 || ratio_bps > 10_000 {
+            return Err(Error::InvalidConsensusConfig);
+        }
+        storage::set_quorum_ratio_bps(&env, ratio_bps);
+        Ok(())
+    }
+
+    /// Sets the minimum number of consensus rounds a signer must participate
+    /// in before their EMA deviation replaces BASE_WEIGHT.  Admin only.
+    pub fn set_min_accuracy_rounds(env: Env, n: u32) -> Result<(), Error> {
+        let admin = storage::get_admin(&env);
+        admin.require_auth();
+        if n == 0 {
+            return Err(Error::InvalidConsensusConfig);
+        }
+        storage::set_min_accuracy_rounds(&env, n);
+        Ok(())
+    }
+
+    /// Sets the weight floor that prevents any signer from being silenced
+    /// entirely by a run of bad scores.  `floor` is in fixed-point ×10000
+    /// units (e.g. 1000 = 0.1 BASE_WEIGHT = 10%).  Admin only.
+    pub fn set_signer_weight_floor(env: Env, floor: u32) -> Result<(), Error> {
+        let admin = storage::get_admin(&env);
+        admin.require_auth();
+        // Floor must be strictly less than BASE_WEIGHT.
+        if floor >= crate::constants::BASE_WEIGHT {
+            return Err(Error::InvalidConsensusConfig);
+        }
+        storage::set_signer_weight_floor(&env, floor);
+        Ok(())
+    }
+
+    /// Returns the current dynamically-computed weight for `signer`.
+    /// New signers (below MIN_ROUNDS) return BASE_WEIGHT.  The result
+    /// is always `>= weight_floor`.
+    pub fn get_signer_weight(env: Env, signer: Address) -> u32 {
+        storage::compute_signer_weight(&env, &signer)
+    }
+
+    /// Returns the EMA deviation stored for `signer` (fixed-point ×10000).
+    /// Returns `0` before the signer has participated in any consensus round.
+    pub fn get_signer_ema_deviation(env: Env, signer: Address) -> u32 {
+        storage::get_signer_ema_deviation(&env, &signer)
+    }
+
+    /// Returns the effective weighted-quorum threshold for the current
+    /// service set, i.e. `total_weight * quorum_ratio / 10000`.
+    pub fn get_effective_threshold(env: Env) -> u64 {
+        let service_set: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&types::DataKey::ServiceSet)
+            .unwrap_or_else(|| Vec::new(&env));
+        storage::compute_effective_threshold(&env, &service_set)
+    }
+
+    /// Accumulates a weighted vote for `(wallet, asset_pair)` consensus from
+    /// `signer`.  When the accumulated weight meets or exceeds the effective
+    /// threshold *and* the score spread across all votes does not exceed
+    /// `ConsensusEpsilon`, consensus fires: the weighted median is written as
+    /// the final score, EMA deviations are updated, and the vote accumulator
+    /// is cleared.
+    ///
+    /// Each signer may submit at most one vote per round.  A signer not in the
+    /// service set is rejected with `UnauthorizedSigner`.
+    pub fn submit_adaptive_vote(
+        env: Env,
+        signer: Address,
+        wallet: Address,
+        asset_pair: Symbol,
+        score: u32,
+        benford_flag: bool,
+        ml_flag: bool,
+        timestamp: u64,
+        confidence: u32,
+        model_version: u32,
+    ) -> Result<bool, Error> {
+        if !storage::has_admin(&env) {
+            return Err(Error::NotInitialized);
+        }
+        signer.require_auth();
+
+        // Validate score/confidence bounds.
+        if score > 100 {
+            return Err(Error::InvalidScore);
+        }
+        if confidence > 100 {
+            return Err(Error::InvalidConfidence);
+        }
+        if timestamp == 0 {
+            return Err(Error::InvalidTimestamp);
+        }
+
+        // Verify signer is in the service set.
+        let service_set: Vec<Address> = env
+            .storage()
+            .instance()
+            .get(&types::DataKey::ServiceSet)
+            .unwrap_or_else(|| Vec::new(&env));
+        let mut signer_idx: Option<u32> = None;
+        for (i, s) in service_set.iter().enumerate() {
+            if s == signer {
+                signer_idx = Some(i as u32);
+                break;
+            }
+        }
+        let idx = signer_idx.ok_or(Error::UnauthorizedSigner)?;
+
+        // Load current round votes.
+        let mut votes = storage::get_consensus_round_votes(&env, &wallet, &asset_pair);
+
+        // Duplicate detection: reject if this signer index already voted.
+        for (vote_idx, _, _) in votes.iter() {
+            if vote_idx == idx {
+                return Err(Error::SignerAlreadyInSet);
+            }
+        }
+
+        // Compute this signer's weight.
+        let weight = storage::compute_signer_weight(&env, &signer);
+        votes.push_back((idx, weight, score));
+        storage::set_consensus_round_votes(&env, &wallet, &asset_pair, &votes);
+
+        // Check if consensus can fire.
+        let threshold = storage::compute_effective_threshold(&env, &service_set);
+        let epsilon: u32 = env
+            .storage()
+            .instance()
+            .get(&types::DataKey::ConsensusEpsilon)
+            .unwrap_or(crate::constants::DEFAULT_CONSENSUS_EPSILON);
+
+        // Sum accumulated weight.
+        let mut acc_weight: u64 = 0;
+        let mut min_score = u32::MAX;
+        let mut max_score = 0u32;
+        for (_, w, s) in votes.iter() {
+            acc_weight += w as u64;
+            if s < min_score { min_score = s; }
+            if s > max_score { max_score = s; }
+        }
+
+        let spread = max_score.saturating_sub(min_score);
+        if acc_weight >= threshold && spread <= epsilon {
+            // Consensus reached — compute weighted median.
+            let consensus_score = storage::weighted_median(&env, &votes)
+                .ok_or(Error::ConsensusInputEmpty)?;
+
+            // Update EMA deviations for all participating signers.
+            for (vote_idx, _, submission_score) in votes.iter() {
+                if let Some(s) = service_set.get(vote_idx) {
+                    storage::update_signer_deviation(&env, &s, submission_score, consensus_score);
+                    storage::increment_signer_round_count(&env, &s);
+                    let new_weight = storage::compute_signer_weight(&env, &s);
+                    storage::set_signer_cached_weight(&env, &s, new_weight);
+                    let new_dev = storage::get_signer_ema_deviation(&env, &s);
+                    events::signer_weight_updated(&env, &s, new_weight, new_dev);
+                }
+            }
+
+            // Write the consensus score.
+            let risk_score = types::RiskScore {
+                score: consensus_score,
+                benford_flag,
+                ml_flag,
+                timestamp,
+                confidence,
+                model_version,
+                benford_score: 0,
+                ml_score: 0,
+                network_score: 0,
+            };
+            storage::set_score(&env, &wallet, &asset_pair, &risk_score);
+
+            events::consensus_reached_adaptive(
+                &env,
+                &wallet,
+                &asset_pair,
+                consensus_score,
+                acc_weight,
+                votes.len(),
+            );
+
+            // Clear the vote accumulator.
+            storage::clear_consensus_round_votes(&env, &wallet, &asset_pair);
+
+            Ok(true)
+        } else {
+            // Consensus not yet reached.
+            Ok(false)
+        }
+    }
 }
 
 // ── Query gate allowlist (stub — full implementation pending) ────────────────

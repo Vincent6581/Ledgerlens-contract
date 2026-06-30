@@ -185,3 +185,29 @@ pub const MAX_EXPIRING_ENTRIES_PER_CALL: u32 = 100;
 /// Maximum number of concurrently pending parameter-change proposals.
 pub const MAX_PENDING_PARAMETER_PROPOSALS: u32 = 10;
 
+// ── #387 Reputation-weighted adaptive consensus ───────────────────────────────
+
+/// Fixed-point scale for weight and deviation values (×10000).
+pub const WEIGHT_FIXED_POINT_SCALE: u32 = 10_000;
+
+/// Base weight assigned to every signer before sufficient observations (fixed-point ×10000 = 1.0).
+pub const BASE_WEIGHT: u32 = 10_000;
+
+/// Default EMA alpha in basis points: 100 bps = 1%.
+pub const DEFAULT_ACCURACY_EMA_ALPHA_BPS: u32 = 100;
+
+/// Minimum allowed EMA alpha in basis points (prevents gaming with very slow updates).
+pub const MIN_ACCURACY_EMA_ALPHA_BPS: u32 = 10;
+
+/// Maximum allowed EMA alpha in basis points.
+pub const MAX_ACCURACY_EMA_ALPHA_BPS: u32 = 500;
+
+/// Default quorum ratio in basis points: 6700 = 67%.
+pub const DEFAULT_QUORUM_RATIO_BPS: u32 = 6_700;
+
+/// Default minimum rounds before EMA replaces base weight.
+pub const DEFAULT_MIN_ACCURACY_ROUNDS: u32 = 5;
+
+/// Default signer weight floor in fixed-point (×10000 = 0.1, i.e. 10% of base).
+pub const DEFAULT_SIGNER_WEIGHT_FLOOR: u32 = 1_000;
+

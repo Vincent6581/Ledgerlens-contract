@@ -1,8 +1,10 @@
 use crate::constants::{
-    BAND_STATE_TTL_EXTEND_TO, BAND_STATE_TTL_THRESHOLD, DEFAULT_CONSENSUS_EPSILON,
-    DEFAULT_CONSENSUS_THRESHOLD_K, DEFAULT_COOLDOWN_SECS, DEFAULT_JUMP_THRESHOLD,
-    DEFAULT_QUORUM_FAILURE_WINDOW_SECS, DEFAULT_RISK_THRESHOLD, DEFAULT_UPGRADE_DELAY_SECS,
-    EMBARGO_TTL_EXTEND_TO, EMBARGO_TTL_THRESHOLD, SCORE_TTL_EXTEND_TO, SCORE_TTL_THRESHOLD,
+    BAND_STATE_TTL_EXTEND_TO, BAND_STATE_TTL_THRESHOLD, BASE_WEIGHT, DEFAULT_ACCURACY_EMA_ALPHA_BPS,
+    DEFAULT_CONSENSUS_EPSILON, DEFAULT_CONSENSUS_THRESHOLD_K, DEFAULT_COOLDOWN_SECS,
+    DEFAULT_JUMP_THRESHOLD, DEFAULT_MIN_ACCURACY_ROUNDS, DEFAULT_QUORUM_FAILURE_WINDOW_SECS,
+    DEFAULT_QUORUM_RATIO_BPS, DEFAULT_RISK_THRESHOLD, DEFAULT_SIGNER_WEIGHT_FLOOR,
+    DEFAULT_UPGRADE_DELAY_SECS, EMBARGO_TTL_EXTEND_TO, EMBARGO_TTL_THRESHOLD, SCORE_TTL_EXTEND_TO,
+    SCORE_TTL_THRESHOLD, WEIGHT_FIXED_POINT_SCALE,
 };
 use crate::errors::Error;
 use crate::types::{
@@ -2204,4 +2206,261 @@ pub fn increment_total_wallets_scored(env: &Env) {
 /// protocol-health metric.
 pub fn get_total_wallets_scored(env: &Env) -> u64 {
     env.storage().instance().get(&DataKey::TotalWalletsScored).unwrap_or(0)
+}
+
+// ── #387 Reputation-weighted adaptive consensus ───────────────────────────────
+
+// ─── EMA alpha ───────────────────────────────────────────────────────────────
+
+pub fn get_accuracy_ema_alpha(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::AccuracyEmaAlpha)
+        .unwrap_or(DEFAULT_ACCURACY_EMA_ALPHA_BPS)
+}
+
+pub fn set_accuracy_ema_alpha(env: &Env, alpha_bps: u32) {
+    env.storage().instance().set(&DataKey::AccuracyEmaAlpha, &alpha_bps);
+}
+
+// ─── Quorum ratio ─────────────────────────────────────────────────────────────
+
+pub fn get_quorum_ratio_bps(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::QuorumRatioBps)
+        .unwrap_or(DEFAULT_QUORUM_RATIO_BPS)
+}
+
+pub fn set_quorum_ratio_bps(env: &Env, ratio_bps: u32) {
+    env.storage().instance().set(&DataKey::QuorumRatioBps, &ratio_bps);
+}
+
+// ─── Signer weight floor ──────────────────────────────────────────────────────
+
+pub fn get_signer_weight_floor(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::SignerWeightFloor)
+        .unwrap_or(DEFAULT_SIGNER_WEIGHT_FLOOR)
+}
+
+pub fn set_signer_weight_floor(env: &Env, floor: u32) {
+    env.storage().instance().set(&DataKey::SignerWeightFloor, &floor);
+}
+
+// ─── Min accuracy rounds ─────────────────────────────────────────────────────
+
+pub fn get_min_accuracy_rounds(env: &Env) -> u32 {
+    env.storage()
+        .instance()
+        .get(&DataKey::MinAccuracyRounds)
+        .unwrap_or(DEFAULT_MIN_ACCURACY_ROUNDS)
+}
+
+pub fn set_min_accuracy_rounds(env: &Env, n: u32) {
+    env.storage().instance().set(&DataKey::MinAccuracyRounds, &n);
+}
+
+// ─── Per-signer deviation (EMA, fixed-point ×10000) ──────────────────────────
+
+/// Returns the stored EMA deviation for `signer`, or `0` if none.
+pub fn get_signer_ema_deviation(env: &Env, signer: &Address) -> u32 {
+    let key = DataKey::SignerDeviation(signer.clone());
+    env.storage().persistent().get(&key).unwrap_or(0)
+}
+
+/// Stores the updated EMA deviation for `signer`.
+pub fn set_signer_ema_deviation(env: &Env, signer: &Address, deviation: u32) {
+    let key = DataKey::SignerDeviation(signer.clone());
+    env.storage().persistent().set(&key, &deviation);
+    env.storage().persistent().extend_ttl(&key, SCORE_TTL_THRESHOLD, SCORE_TTL_EXTEND_TO);
+}
+
+// ─── Per-signer round count ───────────────────────────────────────────────────
+
+pub fn get_signer_round_count(env: &Env, signer: &Address) -> u32 {
+    let key = DataKey::SignerRoundCount(signer.clone());
+    env.storage().persistent().get(&key).unwrap_or(0)
+}
+
+pub fn increment_signer_round_count(env: &Env, signer: &Address) {
+    let key = DataKey::SignerRoundCount(signer.clone());
+    let current: u32 = env.storage().persistent().get(&key).unwrap_or(0);
+    env.storage().persistent().set(&key, &(current + 1));
+    env.storage().persistent().extend_ttl(&key, SCORE_TTL_THRESHOLD, SCORE_TTL_EXTEND_TO);
+}
+
+// ─── Per-signer weight (cached, fixed-point ×10000) ──────────────────────────
+
+/// Returns the cached weight for `signer`.  If absent, returns the floor or
+/// BASE_WEIGHT depending on round count (bootstrap logic runs in lib.rs).
+pub fn get_signer_cached_weight(env: &Env, signer: &Address) -> Option<u32> {
+    let key = DataKey::SignerWeight(signer.clone());
+    env.storage().persistent().get(&key)
+}
+
+/// Stores the recomputed weight for `signer`.
+pub fn set_signer_cached_weight(env: &Env, signer: &Address, weight: u32) {
+    let key = DataKey::SignerWeight(signer.clone());
+    env.storage().persistent().set(&key, &weight);
+    env.storage().persistent().extend_ttl(&key, SCORE_TTL_THRESHOLD, SCORE_TTL_EXTEND_TO);
+}
+
+// ─── In-flight consensus round votes ─────────────────────────────────────────
+
+/// Returns the accumulated weighted votes for a consensus round as
+/// `Vec<(signer_idx: u32, weight: u32, score: u32)>`.  The `signer_idx` is
+/// the position in the service set, stored for duplicate detection.
+pub fn get_consensus_round_votes(
+    env: &Env,
+    wallet: &Address,
+    asset_pair: &Symbol,
+) -> soroban_sdk::Vec<(u32, u32, u32)> {
+    let key = DataKey::ConsensusRoundVotes(wallet.clone(), asset_pair.clone());
+    env.storage()
+        .temporary()
+        .get(&key)
+        .unwrap_or_else(|| soroban_sdk::Vec::new(env))
+}
+
+/// Stores the updated vote accumulator for a round.
+pub fn set_consensus_round_votes(
+    env: &Env,
+    wallet: &Address,
+    asset_pair: &Symbol,
+    votes: &soroban_sdk::Vec<(u32, u32, u32)>,
+) {
+    let key = DataKey::ConsensusRoundVotes(wallet.clone(), asset_pair.clone());
+    env.storage().temporary().set(&key, votes);
+    // Votes expire automatically after ~1 hour (720 ledgers at 5s each).
+    env.storage().temporary().extend_ttl(&key, 720, 720);
+}
+
+/// Clears the vote accumulator after consensus fires or round expires.
+pub fn clear_consensus_round_votes(env: &Env, wallet: &Address, asset_pair: &Symbol) {
+    let key = DataKey::ConsensusRoundVotes(wallet.clone(), asset_pair.clone());
+    env.storage().temporary().remove(&key);
+}
+
+// ─── Weight computation helpers ───────────────────────────────────────────────
+
+/// Computes `signer_weight = BASE_WEIGHT / (1 + ema_deviation)` using
+/// fixed-point arithmetic (scale = `WEIGHT_FIXED_POINT_SCALE`).
+///
+/// Result is clamped to `[floor, BASE_WEIGHT]`.
+pub fn compute_signer_weight(env: &Env, signer: &Address) -> u32 {
+    let floor = get_signer_weight_floor(env);
+    let rounds = get_signer_round_count(env, signer);
+    let min_rounds = get_min_accuracy_rounds(env);
+
+    // Bootstrap phase: use BASE_WEIGHT until enough observations.
+    if rounds < min_rounds {
+        return BASE_WEIGHT;
+    }
+
+    let deviation = get_signer_ema_deviation(env, signer);
+    // weight = BASE_WEIGHT * SCALE / (SCALE + deviation)
+    // where deviation is already in fixed-point ×SCALE units.
+    let scale = WEIGHT_FIXED_POINT_SCALE as u64;
+    let numerator = (BASE_WEIGHT as u64) * scale;
+    let denominator = scale + (deviation as u64);
+    let weight = (numerator / denominator) as u32;
+    weight.max(floor).min(BASE_WEIGHT)
+}
+
+/// Returns the total active weight across all members of `service_set`.
+pub fn compute_total_weight(env: &Env, service_set: &soroban_sdk::Vec<Address>) -> u64 {
+    let mut total: u64 = 0;
+    for signer in service_set.iter() {
+        total += compute_signer_weight(env, &signer) as u64;
+    }
+    total
+}
+
+/// Returns `total_active_weight * quorum_ratio_bps / 10000`.
+pub fn compute_effective_threshold(env: &Env, service_set: &soroban_sdk::Vec<Address>) -> u64 {
+    let total = compute_total_weight(env, service_set);
+    let ratio = get_quorum_ratio_bps(env) as u64;
+    (total * ratio) / 10_000
+}
+
+/// Updates the EMA deviation for `signer` after a consensus event.
+/// `submission_score` is what the signer submitted; `consensus_score` is
+/// the final weighted median.  Both are in 0-100 integer space.
+pub fn update_signer_deviation(
+    env: &Env,
+    signer: &Address,
+    submission_score: u32,
+    consensus_score: u32,
+) {
+    let alpha_bps = get_accuracy_ema_alpha(env) as u64;
+    let scale = WEIGHT_FIXED_POINT_SCALE as u64;
+
+    // abs(submission - consensus) scaled to fixed-point.
+    let abs_dev = if submission_score >= consensus_score {
+        (submission_score - consensus_score) as u64
+    } else {
+        (consensus_score - submission_score) as u64
+    };
+    // Scale deviation to fixed-point: multiply by SCALE so it matches weight units.
+    let new_sample = abs_dev * scale / 100; // normalised to [0, SCALE]
+
+    let old_ema = get_signer_ema_deviation(env, signer) as u64;
+    // EMA: new = alpha * sample + (1 - alpha) * old
+    // alpha_bps is in basis points (10000 = 100%).
+    let new_ema = (alpha_bps * new_sample + (10_000 - alpha_bps) * old_ema) / 10_000;
+    set_signer_ema_deviation(env, signer, new_ema as u32);
+
+    // Invalidate cached weight so it is recomputed on next access.
+    let key = DataKey::SignerWeight(signer.clone());
+    if env.storage().persistent().has(&key) {
+        env.storage().persistent().remove(&key);
+    }
+}
+
+/// Computes the weighted median from `votes`: `Vec<(signer_idx, weight, score)>`.
+/// Returns `None` if votes is empty.
+pub fn weighted_median(
+    env: &Env,
+    votes: &soroban_sdk::Vec<(u32, u32, u32)>,
+) -> Option<u32> {
+    if votes.is_empty() {
+        return None;
+    }
+
+    // Collect into a Rust-side array for sorting (no std, but we can use
+    // a small fixed-size approach since MAX_SERVICE_SIGNERS = 10).
+    let mut pairs: [(u32, u32); 10] = [(0, 0); 10]; // (score, weight)
+    let mut n: usize = 0;
+    for (_, weight, score) in votes.iter() {
+        if n < 10 {
+            pairs[n] = (score, weight);
+            n += 1;
+        }
+    }
+
+    // Sort by score (insertion sort — n ≤ 10).
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && pairs[j - 1].0 > pairs[j].0 {
+            pairs.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+
+    let mut total_weight: u64 = 0;
+    for i in 0..n {
+        total_weight += pairs[i].1 as u64;
+    }
+    let half = total_weight / 2;
+
+    let mut cumulative: u64 = 0;
+    for i in 0..n {
+        cumulative += pairs[i].1 as u64;
+        if cumulative > half {
+            return Some(pairs[i].0);
+        }
+    }
+    Some(pairs[n - 1].0)
 }

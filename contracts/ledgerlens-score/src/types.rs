@@ -521,6 +521,35 @@ pub enum DataKey {
     /// Running total of unique (wallet, asset_pair) combinations ever scored.
     /// Incremented on the *first* successful submission for each new combination.
     TotalWalletsScored,
+    // ── Missing variants referenced elsewhere ─────────────────────────────
+    /// Per-asset-pair HyperLogLog sketch for unique-wallet cardinality estimation.
+    UniqueWalletsHll(Symbol),
+    /// Merkle root of all admin-action events (audit chain).
+    AdminAuditRoot,
+    /// Test-only extend-TTL call counter.
+    TestExtendCount,
+    // ── #387 Reputation-weighted adaptive consensus ───────────────────────
+    /// EMA deviation tracker per signer: u32 fixed-point (scaled ×10000).
+    /// Updated after each consensus event.
+    SignerDeviation(Address),
+    /// Cached signer weight: u32 fixed-point (scaled ×10000).
+    /// BASE_WEIGHT / (1 + ema_deviation).  Invalidated on deviation update.
+    SignerWeight(Address),
+    /// Number of consensus rounds a signer has participated in.
+    /// Used for bootstrapping: signer uses BASE_WEIGHT until ≥ MIN_ACCURACY_ROUNDS.
+    SignerRoundCount(Address),
+    /// EMA alpha in basis points (10–500). Default 100 (1%).
+    AccuracyEmaAlpha,
+    /// Quorum ratio in basis points (default 6700 = 67%).
+    QuorumRatioBps,
+    /// Minimum signer weight floor in fixed-point (scaled ×10000).
+    SignerWeightFloor,
+    /// Minimum rounds before EMA kicks in (bootstrap phase).
+    MinAccuracyRounds,
+    /// Accumulated weighted votes for an in-progress consensus round.
+    /// Key: ConsensusRoundVotes(wallet, asset_pair) -> Vec<(Address, u32, u32)>
+    ///   = (signer, weight_bps, score)
+    ConsensusRoundVotes(Address, Symbol),
 }
 
 impl DataKey {
@@ -648,6 +677,18 @@ impl DataKey {
             DataKey::ScoreBreakdown(a, s) => k2!("ScoreBreak", a, s),
             DataKey::PairScoreCount(s) => k1!("PairScoreCnt", s),
             DataKey::TotalWalletsScored => k0!("TotalWalletsScored"),
+            // ── Missing variants ──────────────────────────────────────────
+            DataKey::AdminAuditRoot => k0!("AdminAuditRoot"),
+            DataKey::TestExtendCount => k0!("TestExtendCount"),
+            // ── #387 Adaptive consensus ───────────────────────────────────
+            DataKey::SignerDeviation(a) => k1!("SignerDeviation", a),
+            DataKey::SignerWeight(a) => k1!("SignerWeight", a),
+            DataKey::SignerRoundCount(a) => k1!("SignerRndCnt", a),
+            DataKey::AccuracyEmaAlpha => k0!("AccuracyEmaAlpha"),
+            DataKey::QuorumRatioBps => k0!("QuorumRatioBps"),
+            DataKey::SignerWeightFloor => k0!("SignerWtFloor"),
+            DataKey::MinAccuracyRounds => k0!("MinAccRounds"),
+            DataKey::ConsensusRoundVotes(a, s) => k2!("ConsRndVotes", a, s),
         }
     }
 }
